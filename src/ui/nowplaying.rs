@@ -1258,7 +1258,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // Over an Automix mix the cover dissolves from the song being left into this one.
     let dissolve = app.mix_cover();
     let leaving = mix::leaving_cover(ui, &track.id, &track.thumbs, dissolve.is_some()).filter(|_| dissolve.is_some());
-    if dissolve.is_some() {
+    let aura = app.mix_aura();
+    if dissolve.is_some() || aura.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
     let round = cs.shape != Shape::Rounded && !fs.plain_shape;
@@ -1286,8 +1287,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let brightness = fs.brightness.unwrap_or(cs.brightness);
     let tint = Color32::from_gray((brightness.clamp(0.1, 1.0) * 255.0) as u8);
     // A soft glow behind the covers while they mix, from the colors of the song being left to
-    // the next's.
-    if let Some(e) = dissolve {
+    // the next's, brightest as the basses trade.
+    if let Some(e) = aura {
         let (from, to) = app.mix_colors();
         mix::paint_aura(ui.painter(), art.center(), side, from, to, e);
     }

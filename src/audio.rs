@@ -102,6 +102,14 @@ fn now_ms() -> u64 {
     EPOCH.elapsed().as_millis() as u64
 }
 
+/// An Automix mix, for the pictures to follow: how long the songs overlap, and when they
+/// trade basses (where their beats were lined up).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mix {
+    pub len: Duration,
+    pub swap: Option<Duration>,
+}
+
 #[derive(Default)]
 pub struct AudioStatus {
     pub position_ms: AtomicU64,
@@ -152,9 +160,10 @@ pub struct AudioStatus {
     crossfade_ms: AtomicU32,
     /// Crossfades line the next song's beat up with this one's (see `beat`).
     automix: AtomicBool,
-    /// How long (ms) the song `mix_gen` was mixed in over, 0 when it wasn't, for the
-    /// pictures to dissolve over as long (see `mix`).
-    mix_ms: AtomicU32,
+    /// How the song `mix_gen` was mixed in, as a fade-out's word (`fade_word`: how long, and
+    /// when the basses traded), 0 when it wasn't by Automix: for the pictures to follow (see
+    /// `mix`).
+    mix_word: AtomicU32,
     mix_gen: AtomicU64,
     /// The sleep timer waits for the song's end: nothing runs into the next song (no
     /// crossfade's `Ending`), so it plays out and ends with `Finished`. Anything that would
@@ -205,10 +214,12 @@ impl AudioStatus {
         self.automix.load(Ordering::Relaxed)
     }
 
-    /// How long Automix mixes the song `generation` in over, once the engine has started it.
-    pub fn mix(&self, generation: u64) -> Option<Duration> {
-        let ms = (self.mix_gen.load(Ordering::Acquire) == generation).then(|| self.mix_ms.load(Ordering::Relaxed))?;
-        (ms > 0).then(|| Duration::from_millis(u64::from(ms)))
+    /// How Automix mixes the song `generation` in, once the engine has started it.
+    pub fn mix(&self, generation: u64) -> Option<Mix> {
+        let word = (self.mix_gen.load(Ordering::Acquire) == generation).then(|| self.mix_word.load(Ordering::Relaxed))?;
+        let ms = |ms: u32| Duration::from_millis(u64::from(ms));
+        let (len, swap) = (word & LEN_MASK, swap_of(word));
+        (len > 0).then(|| Mix { len: ms(len), swap: (swap > 0).then(|| ms(swap)) })
     }
 
     pub fn speed_arc(&self) -> Arc<tempo::Speed> {
@@ -2307,9 +2318,10 @@ fn run(
                 if swap > 0 {
                     status.mixing.store(true, Ordering::Relaxed);
                 }
-                // The pictures dissolve over as long as an Automix mix does (before the
-                // generation, which they check first).
-                status.mix_ms.store(if status.automix.load(Ordering::Relaxed) { fade_in } else { 0 }, Ordering::Relaxed);
+                // The pictures dissolve over as long as an Automix mix does, the cover turning
+                // over as the basses trade (before the generation, which they check first).
+                let word = fade_word(fade_in, (swap > 0).then_some(swap));
+                status.mix_word.store(if status.automix.load(Ordering::Relaxed) { word } else { 0 }, Ordering::Relaxed);
                 status.mix_gen.store(generation, Ordering::Release);
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
@@ -3627,12 +3639,15 @@ mod tests {
     fn a_mix_is_reported_only_for_the_song_it_belongs_to() {
         let status = AudioStatus::default();
         assert_eq!(status.mix(3), None);
-        status.mix_ms.store(11_520, Ordering::Relaxed);
+        status.mix_word.store(fade_word(11_520, Some(6_317)), Ordering::Relaxed);
         status.mix_gen.store(3, Ordering::Release);
-        assert_eq!(status.mix(3), Some(Duration::from_millis(11_520)));
+        assert_eq!(status.mix(3), Some(Mix { len: Duration::from_millis(11_520), swap: Some(Duration::from_millis(6_317)) }));
         assert_eq!(status.mix(4), None);
+        // Automix's plain crossfade: no trade of basses.
+        status.mix_word.store(fade_word(6_000, None), Ordering::Relaxed);
+        assert_eq!(status.mix(3), Some(Mix { len: Duration::from_millis(6_000), swap: None }));
         // A song that wasn't mixed in (Automix off): none, whatever it was before.
-        status.mix_ms.store(0, Ordering::Relaxed);
+        status.mix_word.store(0, Ordering::Relaxed);
         assert_eq!(status.mix(3), None);
     }
 

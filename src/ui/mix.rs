@@ -1,11 +1,15 @@
-//! The pictures while Automix mixes one song into the next: the new song's art and cover
-//! dissolve in over as long as the two songs overlap, rather than the theme's second or so.
+//! The pictures while Automix mixes one song into the next, following the sound: the new
+//! song's art and cover come in over as long as the two songs overlap, rather than the
+//! theme's second or so, and turn over as the songs trade basses (see `audio::fade_word`).
 //!
-//! The cover runs from when the song was asked for; the background from when its new art is
-//! on show (it has nothing to move before that). Around the cover the mix has two more parts:
-//! the cover being left swells a little as it fades and the new one settles in from a little
-//! big, and behind them a soft glow swells and fades, its color going from the song being
-//! left's to the next's.
+//! The cover holds the song being left's till the basses trade and turns over in a couple of
+//! seconds around it: the cover being left swells a little as it fades and the new one
+//! settles in from a little big. Behind them a soft glow swells as the next song comes up,
+//! is brightest as the basses trade and fades with the song being left, its color going from
+//! that song's to the next's. The background, slower, is half way at the trade. (A mix
+//! without one, its songs' beats not lined up, turns over in its middle, all of it going
+//! evenly.) The cover and glow run from when the song was asked for; the background from
+//! when its new art is on show (it has nothing to move before that).
 
 use std::time::{Duration, Instant};
 
@@ -41,9 +45,22 @@ const AURA_PEAK: f32 = 0.46;
 const AURA_REACH: f32 = 0.85;
 const AURA_SWELL: f32 = 0.5;
 
+/// How long the cover takes to turn over as the basses trade, in seconds, centered on it: a
+/// turn, not a flash.
+const COVER_TURN: f64 = 2.0;
+
 fn smooth(from: f32, to: f32, x: f32) -> f32 {
     let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// `t` seconds into a mix `len` long that turns over at `swap` (seconds; its middle without
+/// one): how far through it is, 0 to 1, warped so the turn comes half way.
+fn warped(t: f64, len: f64, swap: Option<f64>) -> f32 {
+    let len = len.max(0.05);
+    let turn = swap.map_or(0.5, |s| (s / len).clamp(0.1, 0.9));
+    let x = (t / len).clamp(0.0, 1.0);
+    (if x < turn { 0.5 * x / turn } else { 0.5 + 0.5 * (x - turn) / (1.0 - turn) }) as f32
 }
 
 /// The two covers `e` of the way through a mix (eased, 0 to 1): how plainly each shows and how
@@ -134,38 +151,66 @@ impl ArtMix {
         self.start.get_or_insert(now);
     }
 
-    /// How far the cover's dissolve has gone, eased 0 to 1, over `secs` from when the song was
-    /// asked for. Its own clock, not the art's: the first moments of an eased dissolve are too
-    /// slight to see, so the two stay together, and a cover can't be left holding the old
-    /// song's for want of a signal. None once it's over.
-    fn cover_progress(&self, secs: f64) -> Option<f32> {
-        let done = self.armed.elapsed().as_secs_f64() / secs.max(0.05);
-        (done < 1.0).then(|| theme::ease_in_out(done as f32))
+    /// How far the cover's dissolve has gone, eased 0 to 1, in a mix `len` seconds long from
+    /// when the song was asked for: over `COVER_TURN` around the basses' trade `swap`, or over
+    /// all of it without one. Its own clock, not the art's: a cover can't be left holding the
+    /// old song's for want of a signal. None once it's over.
+    fn cover_progress(&self, len: f64, swap: Option<f64>) -> Option<f32> {
+        let t = self.armed.elapsed().as_secs_f64();
+        let (from, over) = match swap {
+            Some(s) => {
+                let half = (COVER_TURN / 2.0).min(s).min(len - s).max(0.05);
+                (s - half, 2.0 * half)
+            }
+            None => (0.0, len.max(0.05)),
+        };
+        let done = (t - from) / over;
+        (done < 1.0).then(|| theme::ease_in_out(done.max(0.0) as f32))
     }
 
-    /// How far the background's dissolve has gone, from when the new art is on show. None
-    /// before that (it has nothing to move) and once it's over.
-    fn art_progress(&self, now: f64, secs: f64) -> Option<f32> {
-        let done = (now - self.start?) / secs.max(0.05);
-        (done < 1.0).then(|| theme::ease_in_out(done as f32))
+    /// How far the glow has gone, 0 to 1 (its brightest half way, as the basses trade). None
+    /// once the mix is over.
+    fn aura_progress(&self, len: f64, swap: Option<f64>) -> Option<f32> {
+        let t = self.armed.elapsed().as_secs_f64();
+        (t < len).then(|| warped(t, len, swap))
+    }
+
+    /// How far the background's dissolve has gone, from when the new art is on show: half way
+    /// as the basses trade. None before that (it has nothing to move) and once it's over.
+    fn art_progress(&self, now: f64, len: f64, swap: Option<f64>) -> Option<f32> {
+        let t = now - self.start?;
+        (t < len.max(0.05)).then(|| theme::ease_in_out(warped(t, len, swap)))
     }
 }
 
 impl App {
-    /// How long the playing song is mixed in over, as the engine says (Automix's longest until
-    /// it has started the song).
-    fn mix_secs(&self) -> f64 {
-        self.audio.status.mix(self.generation).map_or(f64::from(AUTOMIX_SECS), |d| d.as_secs_f64())
+    /// How long the playing song is mixed in over, and when the basses trade (seconds), as the
+    /// engine says: Automix's longest, and none, until it has started the song.
+    fn mix_times(&self) -> (f64, Option<f64>) {
+        self.audio.status.mix(self.generation).map_or((f64::from(AUTOMIX_SECS), None), |m| (m.len.as_secs_f64(), m.swap.map(|s| s.as_secs_f64())))
+    }
+
+    /// The mix into the playing song, if one is on.
+    fn mixing(&self) -> Option<ArtMix> {
+        self.mix.filter(|m| m.song == self.generation)
     }
 
     /// The cover's dissolve into the playing song, if one is on: how far it's gone.
     pub(super) fn mix_cover(&self) -> Option<f32> {
-        self.mix.filter(|m| m.song == self.generation)?.cover_progress(self.mix_secs())
+        let (len, swap) = self.mix_times();
+        self.mixing()?.cover_progress(len, swap)
+    }
+
+    /// The glow behind the covers, if a mix is on: how far it's gone.
+    pub(super) fn mix_aura(&self) -> Option<f32> {
+        let (len, swap) = self.mix_times();
+        self.mixing()?.aura_progress(len, swap)
     }
 
     /// The background's dissolve into the playing song's art, if one is on.
     pub(super) fn mix_art(&self, now: f64) -> Option<f32> {
-        self.mix.filter(|m| m.song == self.generation)?.art_progress(now, self.mix_secs())
+        let (len, swap) = self.mix_times();
+        self.mixing()?.art_progress(now, len, swap)
     }
 
     /// The colors the glow goes between: the song being left's accent, then the playing one's.
@@ -260,10 +305,41 @@ mod tests {
     use super::*;
 
     /// A mix asked for `secs` ago.
-    fn asked(secs: u64) -> ArtMix {
+    fn asked(secs: f64) -> ArtMix {
         let mut mix = ArtMix::armed(7);
-        mix.armed = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        mix.armed = Instant::now().checked_sub(Duration::from_secs_f64(secs)).unwrap();
         mix
+    }
+
+    #[test]
+    fn the_cover_turns_over_as_the_basses_trade() {
+        // A 10 s mix whose basses trade 6 s in: the cover being left is all there is till 5 s,
+        // half way at 6, gone by 7.
+        assert_eq!(asked(4.0).cover_progress(10.0, Some(6.0)), Some(0.0));
+        let half = asked(6.0).cover_progress(10.0, Some(6.0)).unwrap();
+        assert!((half - 0.5).abs() < 0.01, "{half}");
+        assert_eq!(asked(7.1).cover_progress(10.0, Some(6.0)), None);
+        // A trade close to the start: the turn is cut to fit, still half way at it.
+        let early = asked(0.5).cover_progress(10.0, Some(0.5)).unwrap();
+        assert!((early - 0.5).abs() < 0.02, "{early}");
+    }
+
+    #[test]
+    fn the_glow_and_the_background_are_half_way_as_the_basses_trade() {
+        let glow = |t: f64| asked(t).aura_progress(10.0, Some(6.0));
+        // Brightest (half way) at the trade, 6 s into 10, not at 5.
+        assert!((glow(6.0).unwrap() - 0.5).abs() < 0.01);
+        assert!((glow(3.0).unwrap() - 0.25).abs() < 0.01);
+        assert!((glow(8.0).unwrap() - 0.75).abs() < 0.01);
+        assert_eq!(glow(10.1), None);
+        // Without a trade: evenly.
+        assert!((asked(5.0).aura_progress(10.0, None).unwrap() - 0.5).abs() < 0.01);
+        let mut mix = ArtMix::armed(7);
+        mix.started(10.0, Color32::RED);
+        assert!((mix.art_progress(16.0, 10.0, Some(6.0)).unwrap() - 0.5).abs() < 1e-6);
+        // From start to end, only ever forward.
+        let steps: Vec<f32> = (0..=40).map(|i| warped(i as f64 / 4.0, 10.0, Some(6.0))).collect();
+        assert!(steps[0] == 0.0 && steps[40] == 1.0 && steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
     }
 
     #[test]
@@ -298,14 +374,14 @@ mod tests {
 
     #[test]
     fn the_cover_runs_from_when_the_song_was_asked_for_even_if_no_art_comes() {
-        let at_start = ArtMix::armed(7).cover_progress(10.0).unwrap();
+        let at_start = ArtMix::armed(7).cover_progress(10.0, None).unwrap();
         assert!(at_start < 0.001, "{at_start}");
-        let half = asked(5).cover_progress(10.0).unwrap();
+        let half = asked(5.0).cover_progress(10.0, None).unwrap();
         assert!((half - 0.5).abs() < 0.01, "{half}");
         // Over once the mix is: asked for 11 s ago, a 10 s mix is done.
-        assert_eq!(asked(11).cover_progress(10.0), None);
+        assert_eq!(asked(11.0).cover_progress(10.0, None), None);
         // Never started: the background has nothing to move.
-        assert_eq!(ArtMix::armed(7).art_progress(100.0, 10.0), None);
+        assert_eq!(ArtMix::armed(7).art_progress(100.0, 10.0, None), None);
     }
 
     #[test]
@@ -315,14 +391,14 @@ mod tests {
         // Starting again doesn't move it, nor the color it started from.
         mix.started(14.0, Color32::BLUE);
         assert_eq!(mix.from, Some(Color32::RED));
-        assert_eq!(mix.art_progress(10.0, 10.0), Some(0.0));
-        let half = mix.art_progress(15.0, 10.0).unwrap();
+        assert_eq!(mix.art_progress(10.0, 10.0, None), Some(0.0));
+        let half = mix.art_progress(15.0, 10.0, None).unwrap();
         assert!((half - 0.5).abs() < 1e-6, "{half}");
-        let late = mix.art_progress(19.9, 10.0).unwrap();
+        let late = mix.art_progress(19.9, 10.0, None).unwrap();
         assert!(late > 0.99 && late < 1.0, "{late}");
-        assert_eq!(mix.art_progress(20.0, 10.0), None);
+        assert_eq!(mix.art_progress(20.0, 10.0, None), None);
         // The engine shortening the mix (a 6 s one, not Automix's longest) brings the end in.
-        assert_eq!(mix.art_progress(16.1, 6.0), None);
+        assert_eq!(mix.art_progress(16.1, 6.0, None), None);
     }
 
     #[test]
