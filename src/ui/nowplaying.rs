@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, icon_button, menu_divider, named, text_at};
-use super::{Action, App, NpTab, Sleep, karaoke};
+use super::{Action, App, NpTab, Sleep, karaoke, mix};
 use crate::lyrics::{Lyrics, Sync, SyncKind};
 use crate::shader::Params;
 use crate::theme::{self, icon};
@@ -159,7 +159,7 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
     if themed && b.mode == BgMode::CoverFullbleed {
         painter.rect_filled(rect, 0.0, look.solid());
     } else if themed && let Some(bg) = app.bg.as_ref().filter(|_| art) {
-        let blend = theme::ease_in_out(((now - app.art_changed - b.crossfade_delay as f64) / b.crossfade_secs.max(0.05) as f64) as f32);
+        let blend = app.mix_art(now).unwrap_or_else(|| theme::ease_in_out(((now - app.art_changed - b.crossfade_delay as f64) / b.crossfade_secs.max(0.05) as f64) as f32));
         let level = if app.reactive_bg && app.playing() && b.mode != BgMode::CoverStatic { (app.audio.status.level() - b.beat_threshold).max(0.0) * b.reactive } else { 0.0 };
         // Over a layer the dim is the canvas's opacity (the theme's `opacity`): the
         // layer shows through instead of black, so only `auto_dim` darkens it.
@@ -197,7 +197,14 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
             child.set_clip_rect(area.intersect(clip));
             // Kept up while hidden too, so it doesn't replay an old song's crossfade when it's back.
-            let fading = b.fullbleed_fade.then(|| fullbleed_fade(&child, &track.id, &track.thumbs, now, b.crossfade_delay as f64, b.crossfade_secs as f64)).flatten();
+            let usual = b.fullbleed_fade.then(|| fullbleed_fade(&child, &track.id, &track.thumbs, now, b.crossfade_delay as f64, b.crossfade_secs as f64)).flatten();
+            // Over an Automix mix it dissolves as slowly as the songs overlap instead.
+            let dissolve = app.mix_cover();
+            let leaving = mix::leaving_cover(&child, &track.id, &track.thumbs, dissolve.is_some());
+            if dissolve.is_some() {
+                child.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            }
+            let fading = leaving.zip(dissolve).or(usual);
             if shows > 0.001 {
                 let tint = Color32::from_gray((fullbleed_level * readable * 255.0) as u8).gamma_multiply(shows);
                 // Over the theme's own background it fades away to show that; alone, into its flat colour.
@@ -1244,6 +1251,16 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if settle_fade < 1.0 {
         ui.multiply_opacity(settle_fade);
     }
+    // The next song's cover, fetched ahead of an Automix mix, loads in the size it'll show at.
+    if let Some(ahead) = &app.ahead {
+        widgets::preload_cover(ui.ctx(), &ahead.thumbs, px);
+    }
+    // Over an Automix mix the cover dissolves from the song being left into this one.
+    let dissolve = app.mix_cover();
+    let leaving = mix::leaving_cover(ui, &track.id, &track.thumbs, dissolve.is_some()).filter(|_| dissolve.is_some());
+    if dissolve.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
     let round = cs.shape != Shape::Rounded && !fs.plain_shape;
     let radius = if round { side / 2.0 } else { fs.radius.or(fs.radius_pct.map(|p| p * side)).unwrap_or(cs.radius_pct.map_or(cs.radius, |p| p * side)).clamp(0.0, (side / 2.0).max(0.0)) };
     let top_only = cs.top_only || fs.top_only;
@@ -1268,6 +1285,12 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     }
     let brightness = fs.brightness.unwrap_or(cs.brightness);
     let tint = Color32::from_gray((brightness.clamp(0.1, 1.0) * 255.0) as u8);
+    // A soft glow behind the covers while they mix, from the colors of the song being left to
+    // the next's.
+    if let Some(e) = dissolve {
+        let (from, to) = app.mix_colors();
+        mix::paint_aura(ui.painter(), art.center(), side, from, to, e);
+    }
     if round {
         if cs.shape == Shape::Record && (app.playing() || cs.spin_when_paused) {
             // Real time since the last frame: egui's smoothed estimate makes uneven frames step.
@@ -1281,7 +1304,15 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             }
         }
         let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
-        widgets::paint_disc(ui, art.center(), side / 2.0, &track.thumbs, angle, tint, px);
+        match (&leaving, dissolve) {
+            // Mixing into this song: the disc being left swells and fades, the new one settles in.
+            (Some(old), Some(e)) => {
+                let z = mix::zoom(e);
+                widgets::paint_disc(ui, art.center(), side / 2.0 * z.old_scale, old, angle, tint.gamma_multiply(z.old_alpha), px);
+                widgets::paint_disc(ui, art.center(), side / 2.0 * z.new_scale, &track.thumbs, angle, tint.gamma_multiply(z.new_alpha), px);
+            }
+            _ => widgets::paint_disc(ui, art.center(), side / 2.0, &track.thumbs, angle, tint, px),
+        }
         if cs.shape == Shape::Record && cs.record_details {
             // Vinyl: faint grooves and a spindle hole.
             let p = ui.painter();
@@ -1292,10 +1323,28 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             p.circle_filled(art.center(), side * 0.022, Color32::from_rgb(10, 10, 12));
         }
     } else {
-        if top_only {
-            widgets::paint_cover_corners(ui, art, &track.thumbs, cr, px);
-        } else {
-            widgets::paint_cover_px(ui, art, &track.thumbs, radius, 1.0, px);
+        let paint_cover = |ui: &Ui, rect: Rect, thumbs: &[crate::model::Thumb]| {
+            if top_only {
+                widgets::paint_cover_corners(ui, rect, thumbs, cr, px);
+            } else {
+                widgets::paint_cover_px(ui, rect, thumbs, radius, 1.0, px);
+            }
+        };
+        // `art` bigger or smaller about its middle.
+        let scaled = |scale: f32| Rect::from_center_size(art.center(), art.size() * scale);
+        match (&leaving, dissolve) {
+            // Mixing into this song: the cover being left swells and fades, the new one settles
+            // in over it from a little big.
+            (Some(old), Some(e)) => {
+                let z = mix::zoom(e);
+                for (thumbs, scale, alpha) in [(old.as_slice(), z.old_scale, z.old_alpha), (track.thumbs.as_slice(), z.new_scale, z.new_alpha)] {
+                    let rect = scaled(scale);
+                    let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    layer.multiply_opacity(alpha);
+                    paint_cover(&layer, rect, thumbs);
+                }
+            }
+            _ => paint_cover(ui, art, &track.thumbs),
         }
         // The animated cover over the still one, faded in once it's moving. Sized to the
         // cover as drawn: `px` is the biggest it may glide to, which can be twice that.

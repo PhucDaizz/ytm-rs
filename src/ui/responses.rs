@@ -449,6 +449,10 @@ impl App {
                     self.art_key = Some(key);
                     // An animated cover on screen keeps its own colours.
                     self.show_cover_colours(now);
+                } else if let Some(mut art) = art {
+                    // The next song's, asked for ahead of the mix: kept for when it plays.
+                    crate::art::soften(&mut art, self.look().background.blur_passes.saturating_sub(6));
+                    self.keep_art_ahead(&key, art);
                 }
             }
             // Smart shuffle's: only the latest one asked for, while the queue is still

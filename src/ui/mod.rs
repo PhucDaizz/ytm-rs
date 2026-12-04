@@ -23,6 +23,7 @@ mod karaoke;
 mod lists;
 mod lyric_prefs;
 mod mini;
+mod mix;
 mod notes;
 mod presence;
 mod nowplaying;
@@ -751,6 +752,10 @@ pub struct App {
     /// `art_key`'s song got no cover: asked again next time, in case it was the network.
     art_uncovered: bool,
     art_changed: f64,
+    /// The Automix mix the art and cover dissolve over (see `mix`).
+    mix: Option<mix::ArtMix>,
+    /// The next song's pictures, fetched before the mix starts.
+    ahead: Option<mix::ArtAhead>,
     art_brightness: f32,
     accent: Color32,
     /// Selected theme (see `preset.rs`).
@@ -1310,6 +1315,8 @@ impl App {
             art_key: None,
             art_uncovered: false,
             art_changed: -10.0,
+            mix: None,
+            ahead: None,
             art_brightness: 0.0,
             accent: theme::RED,
             // Dev hook: YTM_THEME=<preset id> tries a theme without saving it.
@@ -1866,12 +1873,21 @@ impl App {
     /// The accent and background to [`Self::cover_colours`], crossfading there.
     fn show_cover_colours(&mut self, now: f64) {
         let Some(art) = self.cover_colours().cloned() else { return };
+        // The accent being left, for an Automix mix's rings to start from.
+        let before = self.accent;
         self.accent = art.accent;
         self.art_brightness = art.brightness;
         if let Some(bg) = &self.bg {
             bg.set_art(art);
         }
         self.art_changed = now;
+        // The new song's art is on show: the dissolve over the mix starts with it.
+        let generation = self.generation;
+        if let Some(mix) = self.mix.as_mut().filter(|m| m.is_for(generation)) {
+            mix.started(now, before);
+        } else if self.mix.is_some() {
+            log::debug!(target: "ytm_rs::audio", "mix art: new art shown, but the mix is for another song than {generation}");
+        }
     }
 
     /// The animated cover stops (Now playing closed, the window hidden): the colours go
@@ -1949,6 +1965,9 @@ impl eframe::App for App {
         self.pump(ctx, now);
         self.sync_sleep();
         self.sync_staged();
+        // Automix: the next song's pictures come before the mix does.
+        self.fetch_art_ahead();
+        self.show_art_ahead(now);
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));

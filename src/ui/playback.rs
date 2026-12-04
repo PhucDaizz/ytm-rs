@@ -12,7 +12,7 @@ use crate::lyrics::Lyrics;
 use crate::model::Track;
 
 use super::queue::{Entry, QueueFill};
-use super::{App, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, widgets};
+use super::{App, PlayingAs, Repeat, Session, Sleep, StagedNext, jam, lyric_prefs, mix, widgets};
 
 enum Start {
     Usual,
@@ -148,6 +148,10 @@ impl App {
     pub(super) fn request_art(&mut self) {
         let Some(track) = self.current() else { return };
         if self.art_key.as_deref() == Some(track.id.as_str()) && !self.art_uncovered {
+            return;
+        }
+        // Fetched ahead (Automix): `logic` puts it on show, with nothing to wait for.
+        if self.has_art_ahead(&track.id) {
             return;
         }
         // Asked for without a cover too: the answer takes the song before's colours away.
@@ -586,6 +590,8 @@ impl App {
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
         // on); going back or picking a song cuts over.
+        // With Automix the pictures dissolve over the mix too, once this song's art is on show.
+        self.mix = (self.handoff && from.is_zero() && self.crossfade && self.automix).then(|| mix::ArtMix::armed(self.generation));
         self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
