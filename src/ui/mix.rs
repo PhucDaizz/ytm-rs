@@ -11,13 +11,14 @@
 //! evenly.) The cover and glow run from when the song was asked for; the background from
 //! when its new art is on show (it has nothing to move before that).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Ui};
 
 use super::{App, AUTOMIX_SECS};
 use crate::backend::{self, Req};
-use crate::model::Thumb;
+use crate::model::{Thumb, Track};
 use crate::theme;
 
 /// How long before a song ends the next one's pictures are fetched, so they're there when
@@ -276,28 +277,27 @@ impl App {
 
 /// While the cover dissolves: the pictures of the cover it's leaving, remembered from the
 /// frames before the song changed. None when it isn't dissolving, or there's nothing to leave.
-pub(super) fn leaving_cover(ui: &Ui, id: &str, thumbs: &[Thumb], dissolving: bool) -> Option<Vec<Thumb>> {
+pub(super) fn leaving_cover(ui: &Ui, song: &Track, dissolving: bool) -> Option<Arc<Track>> {
     #[derive(Clone)]
     struct Seen {
-        id: String,
-        thumbs: Vec<Thumb>,
-        old: Vec<Thumb>,
+        song: Arc<Track>,
+        old: Option<Arc<Track>>,
     }
     let key = egui::Id::unique("mix-cover");
-    let mut seen = ui.ctx().data(|d| d.get_temp::<Seen>(key)).unwrap_or_else(|| Seen { id: id.to_owned(), thumbs: thumbs.to_vec(), old: Vec::new() });
+    let mut seen = ui.ctx().data(|d| d.get_temp::<Seen>(key)).unwrap_or_else(|| Seen { song: Arc::new(song.clone()), old: None });
     let mut changed = false;
-    if seen.id != id {
-        seen = Seen { id: id.to_owned(), thumbs: thumbs.to_vec(), old: seen.thumbs };
+    if seen.song.id != song.id {
+        seen = Seen { song: Arc::new(song.clone()), old: Some(seen.song) };
         changed = true;
     }
-    if !dissolving && !seen.old.is_empty() {
-        seen.old.clear();
+    if !dissolving && seen.old.is_some() {
+        seen.old = None;
         changed = true;
     }
     if changed {
         ui.ctx().data_mut(|d| d.insert_temp(key, seen.clone()));
     }
-    (!seen.old.is_empty()).then_some(seen.old)
+    seen.old
 }
 
 #[cfg(test)]
